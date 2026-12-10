@@ -1,0 +1,503 @@
+import cv2
+import ncnn
+import numpy as np
+import time
+import os
+
+MODEL_PARAM = "best_fp16_model/model_fp16.ncnn.param"
+#MODEL_PARAM = "best_ncnn_model/model.ncnn.param"
+
+
+MODEL_BIN = "best_fp16_model/model_fp16.ncnn.bin"
+#MODEL_BIN = "best_ncnn_model/model.ncnn.bin"
+
+VIDEO_PATH = "video_1.mp4"
+
+
+
+# Giữ nguyên độ phân giải mô hình
+
+INPUT_SIZE = 640
+CONF_THRESHOLD = 0.15
+NMS_THRESHOLD = 0.45
+
+FRAME_SKIP = 12
+
+DISPLAY_WIDTH = 480
+
+
+LINE_POSITION = 0.70
+
+
+IOU_THRESHOLD = 0.30
+MAX_DISAPPEARED = 10
+
+# =====================================================
+# 2. OPENCV OPTIMIZATION
+# =====================================================
+
+cv2.setNumThreads(1)
+
+# =====================================================
+# 3. LOAD NCNN MODEL
+# =====================================================
+
+print("Loading NCNN model...")
+
+net = ncnn.Net()
+net.opt.use_vulkan_compute = False
+net.opt.num_threads = 2
+net.opt.lightmode = True
+
+ret1 = net.load_param(MODEL_PARAM)
+ret2 = net.load_model(MODEL_BIN)
+
+if ret1 != 0 or ret2 != 0:
+    raise RuntimeError("Cannot load NCNN model!")
+
+print("NCNN MODEL LOADED SUCCESSFULLY")
+
+# =====================================================
+# 4. IOU CALCULATION
+# =====================================================
+
+def calculate_iou(box1, box2):
+
+    x1 = max(box1[0], box2[0])
+    y1 = max(box1[1], box2[1])
+
+    x2 = min(box1[2], box2[2])
+    y2 = min(box1[3], box2[3])
+
+    inter_w = max(0, x2 - x1)
+    inter_h = max(0, y2 - y1)
+    
+    intersection = inter_w * inter_h
+
+    area1 = max(0, box1[2] - box1[0]) * \
+            max(0, box1[3] - box1[1])
+
+    area2 = max(0, box2[2] - box2[0]) * \
+            max(0, box2[3] - box2[1])
+
+    union = area1 + area2 - intersection
+
+    if union <= 0:
+        return 0
+        
+    return intersection / union
+
+# =====================================================
+# 5. NCNN DETECTION
+# =====================================================
+
+def detect_people(frame):
+
+    height, width = frame.shape[:2]
+
+    # Letterbox: giữ tỷ lệ ảnh, đưa về 640x640
+    scale = min(
+        INPUT_SIZE / width,
+        INPUT_SIZE / height
+    )
+
+    new_w = int(width * scale)
+    new_h = int(height * scale)
+
+    resized = cv2.resize(
+        frame,
+        (new_w, new_h),
+        interpolation=cv2.INTER_LINEAR
+    )
+
+    canvas = np.full(
+        (INPUT_SIZE, INPUT_SIZE, 3),
+        114,
+        dtype=np.uint8
+    )
+
+    pad_x = (INPUT_SIZE - new_w) // 2
+    pad_y = (INPUT_SIZE - new_h) // 2
+
+    canvas[
+        pad_y:pad_y + new_h,
+        pad_x:pad_x + new_w
+    ] = resized
+
+    # BGR -> RGB
+    rgb = cv2.cvtColor(
+        canvas,
+        cv2.COLOR_BGR2RGB
+    )
+
+    rgb = np.ascontiguousarray(rgb)
+    mat = ncnn.Mat.from_pixels(
+        rgb,
+        ncnn.Mat.PixelType.PIXEL_RGB,
+        INPUT_SIZE,
+        INPUT_SIZE
+    )
+
+    mat.substract_mean_normalize(
+        [0, 0, 0],
+        [1 / 255, 1 / 255, 1 / 255]
+    )
+
+    extractor = net.create_extractor()
+    extractor.input("in0", mat)
+
+    ret, output = extractor.extract("out0")
+
+    if ret != 0:
+        return []
+
+    predictions = np.array(output, dtype=np.float32)
+    predictions = np.squeeze(predictions)
+
+    if predictions.ndim != 2:
+        return []
+
+    # Chuyển về dạng N x 5
+    if predictions.shape[0] == 5:
+        predictions = predictions.T
+
+    if predictions.shape[1] < 5:
+        return []
+
+    boxes = []
+    scores = []
+
+    for row in predictions:
+        cx, cy, bw, bh, score = row[:5]
+
+        if not np.isfinite(score):
+            continue
+
+        if score < CONF_THRESHOLD:
+            continue
+
+        # Tọa độ tâm -> tọa độ góc
+        x1 = cx - bw / 2
+        y1 = cy - bh / 2
+
+        x2 = cx + bw / 2
+        y2 = cy + bh / 2
+
+        # Bỏ phần padding
+        x1 = (x1 - pad_x) / scale
+        y1 = (y1 - pad_y) / scale
+
+        x2 = (x2 - pad_x) / scale
+        y2 = (y2 - pad_y) / scale
+
+        # Giới hạn trong ảnh gốc
+        x1 = max(0, min(width - 1, x1))
+        y1 = max(0, min(height - 1, y1))
+
+        x2 = max(0, min(width - 1, x2))
+        y2 = max(0, min(height - 1, y2))
+
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        boxes.append([
+            int(x1),
+            int(y1),
+            int(x2 - x1),
+            int(y2 - y1)
+        ])
+
+        scores.append(float(score))
+
+    # Non-Maximum Suppression
+    if not boxes:
+        return []
+    indices = cv2.dnn.NMSBoxes(
+        boxes,
+        scores,
+        CONF_THRESHOLD,
+        NMS_THRESHOLD
+    )
+
+    detections = []
+
+    if len(indices) > 0:
+
+        for i in np.array(indices).flatten():
+            x, y, w, h = boxes[i]
+            detections.append([
+                x,
+                y,
+                x + w,
+                y + h,
+                scores[i]
+            ])
+
+    return detections
+
+# =====================================================
+# 6. SIMPLE IOU TRACKER
+# =====================================================
+
+tracks = {}
+next_id = 0
+
+def update_tracker(detections):
+    global next_id
+
+    # Tăng số frame mất dấu
+    for track_id in list(tracks.keys()):
+        tracks[track_id]["missed"] += 1
+
+    matched_tracks = set()
+    matched_detections = set()
+    
+    candidates = []
+    
+    # Tính IoU giữa track và detection
+    for track_id, track in tracks.items():
+        for index, detection in enumerate(detections):
+            iou = calculate_iou(
+                track["bbox"],
+                detection[:4]
+            )
+            if iou >= IOU_THRESHOLD:
+                candidates.append(
+                    (iou, track_id, index)
+                )
+    # Ghép cặp IoU cao nhất trước
+    candidates.sort(reverse=True)
+    for iou, track_id, index in candidates:
+        if track_id in matched_tracks:
+            continue
+        if index in matched_detections:
+            continue
+            
+        detection = detections[index]
+        tracks[track_id]["bbox"] = detection[:4]
+        tracks[track_id]["score"] = detection[4]
+        tracks[track_id]["missed"] = 0
+
+        matched_tracks.add(track_id)
+        matched_detections.add(index)
+
+    # Tạo ID mới
+    for index, detection in enumerate(detections):
+        if index in matched_detections:
+            continue
+        tracks[next_id] = {
+            "bbox": detection[:4],
+            "score": detection[4],
+            "missed": 0,
+            "counted": False,
+            "previous_y": None
+        }
+        next_id += 1
+    # Xóa track mất dấu quá lâu
+    for track_id in list(tracks.keys()):
+        if tracks[track_id]["missed"] > MAX_DISAPPEARED:
+            del tracks[track_id]
+# =====================================================
+# 7. COUNTING IN / OUT
+# =====================================================
+total_in = 0
+total_out = 0
+
+def count_people(line_y):
+    global total_in, total_out
+    for track_id, track in tracks.items():
+        if track["missed"] != 0:
+            continue
+        x1, y1, x2, y2 = track["bbox"]
+        center_y = int((y1 + y2) / 2)
+        previous_y = track["previous_y"]
+        if previous_y is not None and not track["counted"]:
+            
+            # Top -> Bottom = IN
+            if previous_y < line_y <= center_y:
+                total_in += 1
+                track["counted"] = True
+                print("IN:", track_id)
+
+            # Bottom -> Top = OUT
+            elif previous_y > line_y >= center_y:
+                total_out += 1
+                track["counted"] = True
+                print("OUT:", track_id)
+        track["previous_y"] = center_y
+# =====================================================
+# 8. DRAW RESULTS
+# =====================================================
+
+def draw_results(frame, line_y):
+    # Đường đếm
+    cv2.line(
+        frame,
+        (0, line_y),
+        (frame.shape[1], line_y),
+        (0, 255, 255),
+        2
+    )
+
+    for track_id, track in tracks.items():
+        if track["missed"] != 0:
+            continue
+        x1, y1, x2, y2 = map(
+            int,
+            track["bbox"]
+        )
+
+        center_y = int((y1 + y2) / 2)
+        cv2.rectangle(
+            frame,
+            (x1, y1),
+            (x2, y2),
+            (0, 255, 0),
+            2
+        )
+
+        cv2.circle(
+            frame,
+            (int((x1 + x2) / 2), center_y),
+            4,
+            (0, 0, 255),
+            -1
+        )
+        
+        cv2.putText(
+            frame,
+            f"ID: {track_id}",
+            (x1, max(20, y1 - 7)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            (0, 255, 0),
+            2
+        )
+
+    # Hiển thị IN / OUT
+    cv2.putText(
+        frame,
+        f"IN: {total_in}",
+        (20, 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.3,
+        (0, 255, 0),
+        3
+    )
+
+    cv2.putText(
+        frame,
+        f"OUT: {total_out}",
+        (20, 70),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.3,
+        (0, 0, 255),
+        3
+    )
+
+# =====================================================
+# 9. MAIN PROGRAM
+# =====================================================
+
+if not os.path.exists(VIDEO_PATH):
+    raise FileNotFoundError(
+        f"Cannot find video: {VIDEO_PATH}"
+    )
+
+cap = cv2.VideoCapture(VIDEO_PATH)
+
+if not cap.isOpened():
+    raise RuntimeError("Cannot open video!")
+
+frame_count = 0
+inference_fps = 0.0
+processing_fps = 0.0
+
+fps_start = time.perf_counter()
+fps_frames = 0
+
+last_inference_time = 0.0
+
+print("START DETECTION")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        break
+    frame_count += 1
+    fps_frames += 1
+    height, width = frame.shape[:2]
+    line_y = int(height * LINE_POSITION)
+    
+    # Chỉ chạy NCNN theo chu kỳ
+    if frame_count % FRAME_SKIP == 1:
+        start = time.perf_counter()
+        detections = detect_people(frame)
+        last_inference_time = (
+            time.perf_counter() - start
+        )
+        inference_fps = (
+            1.0 / last_inference_time
+            if last_inference_time > 0
+            else 0.0
+        )
+        update_tracker(detections)
+        count_people(line_y)
+    # Tính FPS xử lý video
+    elapsed = time.perf_counter() - fps_start
+    if elapsed >= 1.0:
+        processing_fps = fps_frames / elapsed
+        fps_frames = 0
+        fps_start = time.perf_counter()
+    # Vẽ kết quả
+    draw_results(frame, line_y)
+    cv2.putText(
+        frame,
+        f"Inference FPS: {inference_fps:.2f}",
+        (20, 110),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.3,
+        (255, 255, 0),
+        3
+    )
+
+    cv2.putText(
+        frame,
+        f"Processing FPS: {processing_fps:.2f}",
+        (20, 145),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.3,
+        (255, 255, 0),
+        3
+    )
+
+    # Thu nhỏ khung hiển thị, không đổi đầu vào mô hình
+    display_height = int(
+        height * DISPLAY_WIDTH / width
+    )
+    
+    display_frame = cv2.resize(
+        frame,
+        (DISPLAY_WIDTH, display_height),
+        interpolation=cv2.INTER_AREA
+    )
+
+    cv2.imshow(
+        "YOLO NCNN - Raspberry Pi 3",
+        display_frame
+    )
+    if cv2.waitKey(1) & 0xFF == ord("q"):
+        break
+
+# =====================================================
+# 10. RELEASE
+# =====================================================
+
+cap.release()
+cv2.destroyAllWindows()
+
+print("\n========== FINAL RESULT ==========")
+print("TOTAL IN :", total_in)
+print("TOTAL OUT:", total_out)
+print("==================================")
+
